@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import { setHostFunctionsForTesting } from "peckboard-plugin-sdk";
 import { dispatch } from "../src/lib";
 import { handle } from "../src/index";
@@ -237,6 +237,39 @@ describe("ssh_run_many", () => {
     expect(v.payload.results[1]).toMatchObject({ host: "web2", ok: false, error: "auth failed" });
     expect(v.payload.results[2]).toMatchObject({ host: "web3", ok: true });
     expect(activity(f).map((a) => a.id).sort()).toEqual([1, 2, 3]);
+  });
+  it("does not start a host that could run past the call's deadline, and audits the ones that ran", () => {
+    let clock = 1_000_000;
+    const spy = vi.spyOn(Date, "now").mockImplementation(() => clock);
+    try {
+      const f = installHost(
+        {
+          hosts: {
+            h1: pwHost("h1", "web1", "10.0.0.1", "a"),
+            h2: pwHost("h2", "web2", "10.0.0.2", "b"),
+            h3: pwHost("h3", "web3", "10.0.0.3", "c"),
+          },
+        },
+        {
+          ssh: {
+            exec: (i) => {
+              clock += 290_000;
+              return execOk(i.host);
+            },
+          },
+        },
+      );
+      // worst case per host: 15 s connect + 280 s command = 295 s
+      const v = invoke({ tool: "ssh_run_many", arguments: { all: true, command: "sleep 280", reason: "r", timeout_secs: 280 } });
+      expect(f.callsTo("ssh_exec").map((i) => i.host)).toEqual(["10.0.0.1", "10.0.0.2"]);
+      expect(v.payload.count).toBe(3);
+      expect(v.payload.ok_count).toBe(2);
+      expect(v.payload.results[2]).toMatchObject({ host: "web3", ok: false, skipped: true });
+      expect(v.payload.results[2].error).toMatch(/610 s/);
+      expect(activity(f)).toHaveLength(2);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 

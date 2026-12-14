@@ -264,41 +264,57 @@ function resolveTargets(args: any): HostRecord[] {
   return out;
 }
 
+/// Time a plugin call may use before the 610 s deadline kills the instance,
+/// minus a margin for the store writes after the last host.
+export const RUN_MANY_BUDGET_MS = 600_000;
+/// Worst case of one host when the caller gives no timeout: core's default
+/// command timeout (30 s) and connect timeout (15 s).
+const DEFAULT_CMD_SECS = 30;
+const DEFAULT_CONNECT_SECS = 15;
+
 /// Runs on one host after another: a plugin call is synchronous, so the old
-/// parallel batch op is now a sequence (the call takes the sum of the hosts'
-/// times, bounded by the 610 s deadline). A failing host does not stop the
-/// others.
+/// parallel batch op is now a sequence. A failing host does not stop the
+/// others. Each host's result is audited as soon as it is back, so a command
+/// that ran is in the activity log even if a later host fails. A host whose
+/// worst case (connect + command timeout) would cross the call's deadline is
+/// not started: it comes back as skipped instead of the instance being
+/// killed with every result lost.
 export function sshRunMany(args: any, actor: Actor): any {
   const command = reqStr(args?.command, "command");
   const t = numOpt(args?.timeout_secs);
   const targets = resolveTargets(args);
-  const results = targets.map((rec) => attempt(() => sshExec(connFields(rec), command, t)));
-  return sshRunManyFinalize(
-    args,
-    { command, targets: targets.map((r) => ({ id: r.id, label: r.label })) },
-    { results },
-    actor,
-  );
-}
-
-function sshRunManyFinalize(_args: any, resume: any, res: any, actor: Actor): any {
-  const arr: any[] = res && Array.isArray(res.results) ? res.results : [];
-  const results = (resume.targets as Array<{ id: string; label: string }>).map((t, i) => {
+  const started = Date.now();
+  const results: any[] = [];
+  for (const rec of targets) {
+    const conn = connFields(rec);
+    const connectSecs = typeof conn?.connect_timeout_secs === "number" ? conn.connect_timeout_secs : DEFAULT_CONNECT_SECS;
+    const worstMs = (connectSecs + (t ?? DEFAULT_CMD_SECS)) * 1000;
+    if (Date.now() - started + worstMs > RUN_MANY_BUDGET_MS) {
+      results.push({
+        host: rec.label,
+        host_id: rec.id,
+        ok: false,
+        skipped: true,
+        error: "skipped: not started because it could run past the call's 610 s limit — run the command again on the remaining hosts",
+      });
+      continue;
+    }
+    const res = attempt(() => sshExec(conn, command, t));
     try {
-      const r = finalizeExec("ssh_run_many", t.id, t.label, resume.command, arr[i], actor);
-      return {
-        host: t.label,
-        host_id: t.id,
+      const r = finalizeExec("ssh_run_many", rec.id, rec.label, command, res, actor);
+      results.push({
+        host: rec.label,
+        host_id: rec.id,
         ok: r.exit_code === 0 && !r.timed_out,
         exit_code: r.exit_code,
         stdout: r.stdout,
         stderr: r.stderr,
         timed_out: r.timed_out,
-      };
+      });
     } catch (e) {
-      return { host: t.label, host_id: t.id, ok: false, error: e instanceof Error ? e.message : String(e) };
+      results.push({ host: rec.label, host_id: rec.id, ok: false, error: e instanceof Error ? e.message : String(e) });
     }
-  });
+  }
   return { count: results.length, ok_count: results.filter((r) => r.ok).length, results };
 }
 
