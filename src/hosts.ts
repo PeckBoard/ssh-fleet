@@ -15,8 +15,16 @@
 // them at a vault key by hand. The plugin deliberately cannot write to the
 // vault, so there is no automatic migration.
 
+//
+// CONCURRENCY: several instances of this plugin run at once (manifest
+// `concurrency`). Every read→modify→write of a host record holds that host's
+// store lease (`lease.ts`), and a new host claims its id atomically
+// (`counter.ts`), so a status update can neither undo an edit nor bring a
+// removed host back.
+
 import { storeList, storeGet, storePut, storeDelete, sshKeyList, SshConn, SshAuth } from "./host";
-import { nextSeq } from "./counter";
+import { claimSeq } from "./counter";
+import { BUSY_MSG, hostLease, withLease } from "./lease";
 
 const COLLECTION = "hosts";
 
@@ -251,21 +259,53 @@ export function putHost(rec: HostRecord): void {
 }
 
 export function deleteHost(id: string): boolean {
-  if (!getHost(id)) return false;
-  storeDelete(COLLECTION, id);
-  return true;
+  return withLease(
+    hostLease(id),
+    () => {
+      if (!getHost(id)) return false;
+      storeDelete(COLLECTION, id);
+      return true;
+    },
+    () => {
+      throw new Error(BUSY_MSG);
+    },
+  );
 }
 
-function mintId(): string {
-  return "h" + nextSeq("host_seq");
-}
-
-/// Create or update a host from input, returning the redacted view.
-export function saveHostFromInput(input: any): PublicHost {
+/// Create or update a host from input, returning the redacted view. A new
+/// host without an id claims the next free `h<n>`; an update (or a create
+/// under a caller-chosen id) re-reads and writes under the host's lease.
+/// `mustExist`: refuse instead of creating when the id is unknown (an update
+/// racing a removal never brings the host back).
+export function saveHostFromInput(input: any, mustExist = false): PublicHost {
   const id = trimStr(input?.id);
-  const existing = id ? getHost(id) : null;
-  const rec = buildRecord(input, existing, mintId);
-  putHost(rec);
+  let rec: HostRecord;
+  if (!id) {
+    // Validate before claiming, so a bad input never takes a number.
+    buildRecord(input, null, () => "draft");
+    let made: HostRecord | null = null;
+    claimSeq(
+      "host_seq",
+      COLLECTION,
+      (n) => "h" + n,
+      (n) => (made = buildRecord(input, null, () => "h" + n)),
+    );
+    rec = made as unknown as HostRecord;
+  } else {
+    rec = withLease(
+      hostLease(id),
+      () => {
+        const existing = getHost(id);
+        if (mustExist && !existing) throw new Error(`no host with id '${id}'`);
+        const next = buildRecord(input, existing, () => id);
+        putHost(next);
+        return next;
+      },
+      () => {
+        throw new Error(BUSY_MSG);
+      },
+    );
+  }
   return redact(rec, keyNameMap([rec]));
 }
 
@@ -281,19 +321,26 @@ export function resolveHost(ref: unknown): HostRecord {
   return m;
 }
 
-/// Record the outcome of an operation against a host (best-effort; never throws).
+/// Record the outcome of an operation against a host (best-effort; never
+/// throws). Skipped when the host's lease stays busy: status is advisory.
 export function updateHostStatus(
   id: string,
   patch: { ok: boolean; fingerprint?: string; error?: string; at?: string },
 ): void {
   try {
-    const rec = getHost(id);
-    if (!rec) return;
-    rec.last_status = patch.ok ? "ok" : "error";
-    rec.last_seen = patch.at ?? nowIso();
-    if (patch.fingerprint) rec.last_fingerprint = patch.fingerprint;
-    rec.last_error = patch.ok ? undefined : patch.error;
-    putHost(rec);
+    withLease(
+      hostLease(id),
+      () => {
+        const rec = getHost(id);
+        if (!rec) return;
+        rec.last_status = patch.ok ? "ok" : "error";
+        rec.last_seen = patch.at ?? nowIso();
+        if (patch.fingerprint) rec.last_fingerprint = patch.fingerprint;
+        rec.last_error = patch.ok ? undefined : patch.error;
+        putHost(rec);
+      },
+      () => undefined,
+    );
   } catch (_e) {
     // status is advisory; ignore persistence hiccups
   }

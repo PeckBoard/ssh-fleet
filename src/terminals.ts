@@ -12,8 +12,12 @@ import { getHost, listHosts, toConn, nowIso } from "./hosts";
 import { logActivity } from "./activity";
 
 function defTimeout(): number | undefined {
-  const v = getSetting("connect_timeout_secs");
-  return typeof v === "number" ? v : undefined;
+  try {
+    const v = getSetting("connect_timeout_secs");
+    return typeof v === "number" ? v : undefined;
+  } catch (_e) {
+    return undefined; // `settings` not granted: core's default
+  }
 }
 
 /// `terminal.hosts.list` — every stored host, no credentials.

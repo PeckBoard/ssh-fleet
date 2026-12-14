@@ -23,23 +23,31 @@ and drives them over MCP tools, with a **live activity dashboard**.
 
 SSH itself runs through **native host functions in Peckboard core** (a pure-Rust
 `russh` client), so credentials stay in memory and are never written to disk.
-This plugin requires a core build that provides the `peckboard_ssh_*` host
-functions and the `ssh` / `ssh_keys` permissions.
+Version 1.0.0 is a component plugin built with the Peckboard plugin SDK and
+needs Peckboard 0.2.0 or later (the component plugin runtime). It asks for the
+capabilities `ssh` (to **any host**: hosts are added by you at run time),
+`ssh-keys`, `store`, `settings` and `user-authority`; the operator grants them
+at install and may narrow them (for example to a host pattern). A call to a
+host outside the grant is refused and recorded in the plugin's audit log; the
+tool reports the refusal and the host shows it as its last error.
+
+Up to four calls run at once, so a long command on one host never blocks the
+dashboard, the terminals or another agent's call.
 
 ## Vault keys (recommended)
 
 A host can authenticate with a key held in **Peckboard's own SSH key vault**
-(Settings → SSH keys), referenced by its `key_id`. The plugin then stores *no
-key material at all* — only the id. Core resolves the id, decrypts the key from
+(Settings → SSH keys), referenced by its `key_id`. The plugin then stores _no
+key material at all_ — only the id. Core resolves the id, decrypts the key from
 the vault, and uses it for that one connection.
 
-- In the dashboard, the add/edit host form's **Auth** choice offers *Vault key*
-  (the default), *Password*, and *Private key*; the vault key is picked from a
+- In the dashboard, the add/edit host form's **Auth** choice offers _Vault key_
+  (the default), _Password_, and _Private key_; the vault key is picked from a
   dropdown of the keys core reports.
 - Over MCP, pass `key_id` to `ssh_host_add` / `ssh_host_update`. Such a host
   reports `auth_kind: "key_ref"` with its `key_id` and `key_name` in
   `ssh_host_list`.
-- The plugin can only **read key metadata** (`peckboard_ssh_key_list`: id, name,
+- The plugin can only **read key metadata** (`ssh_key_list`: id, name,
   type, fingerprint) — never the private key, its ciphertext, or its passphrase.
   It cannot write to the vault.
 
@@ -52,25 +60,24 @@ and granting it would let any plugin inject keys other plugins could then use.
 The dashboard flags inline-key hosts with a **legacy inline key** badge; re-point
 them by editing the host and choosing a vault key.
 
-> **Upgrading from 0.2.x re-triggers the approval prompt.** This release adds the
-> `ssh_keys` permission, and Peckboard's approval is bound to the exact
-> permission set, so you must re-approve the plugin in Settings → Plugins after
-> updating.
+> **Upgrading from 0.x to 1.0.0** installs a new component: Peckboard shows
+> the plugin as "needs update", installs 1.0.0 and asks for consent to its
+> capabilities. Hosts, activity and the setting are kept.
 
 ## MCP Tools
 
-| Tool | What it does |
-| --- | --- |
-| `ssh_host_add` | Register a host: `hostname` + `username` + one credential (`key_id` \| `password` \| `private_key` [+ `passphrase`]), plus optional `label`, `port`, `tags`, `known_host`. |
-| `ssh_host_update` | Update a host by `id`; omit a credential to keep the current one, or pass `key_id` / `password` / `private_key` to switch auth kind. |
-| `ssh_host_remove` | Remove a host (by id, label, or hostname). |
-| `ssh_host_list` | List hosts (credentials redacted) with last-seen status; vault-key hosts report `auth_kind: "key_ref"` with `key_id` + `key_name`. |
-| `ssh_probe` | Connect + authenticate without running anything; returns the server-key fingerprint (for pinning) and latency. Optional `reason`. |
-| `ssh_run` | Run a command on one host → `{exit_code, stdout, stderr, …}` (1 MiB/stream). **Requires `reason`.** |
-| `ssh_run_many` | Run a command across `hosts` / a `tag` / `all` hosts → per-host results. **Requires `reason`.** |
-| `ssh_read_file` | Read a remote file over SFTP (returns text + base64). Optional `reason`. |
-| `ssh_write_file` | Write/overwrite a remote file (`content` text or `content_base64` binary). **Requires `reason`.** |
-| `ssh_edit_file` | Edit a remote file: full-content replace, or literal `find`/`replace`. **Requires `reason`.** |
+| Tool              | What it does                                                                                                                                                               |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ssh_host_add`    | Register a host: `hostname` + `username` + one credential (`key_id` \| `password` \| `private_key` [+ `passphrase`]), plus optional `label`, `port`, `tags`, `known_host`. |
+| `ssh_host_update` | Update a host by `id`; omit a credential to keep the current one, or pass `key_id` / `password` / `private_key` to switch auth kind.                                       |
+| `ssh_host_remove` | Remove a host (by id, label, or hostname).                                                                                                                                 |
+| `ssh_host_list`   | List hosts (credentials redacted) with last-seen status; vault-key hosts report `auth_kind: "key_ref"` with `key_id` + `key_name`.                                         |
+| `ssh_probe`       | Connect + authenticate without running anything; returns the server-key fingerprint (for pinning) and latency. Optional `reason`.                                          |
+| `ssh_run`         | Run a command on one host → `{exit_code, stdout, stderr, …}` (1 MiB/stream). **Requires `reason`.**                                                                        |
+| `ssh_run_many`    | Run a command across `hosts` / a `tag` / `all` hosts → per-host results. **Requires `reason`.**                                                                            |
+| `ssh_read_file`   | Read a remote file over SFTP (returns text + base64). Optional `reason`.                                                                                                   |
+| `ssh_write_file`  | Write/overwrite a remote file (`content` text or `content_base64` binary). **Requires `reason`.**                                                                          |
+| `ssh_edit_file`   | Edit a remote file: full-content replace, or literal `find`/`replace`. **Requires `reason`.**                                                                              |
 
 `reason` is one short sentence (trimmed, 1–300 chars) saying why the agent is
 doing it; a missing, blank, or over-long reason is rejected before anything
@@ -89,8 +96,8 @@ It follows the app's light/dark theme and palette, and below ~760px wide the
 two panels become tabs.
 
 - **Hosts** — compact rows built for large fleets: status dot, label, last seen,
-  `user@host:port`, auth kind (vault key name, password, or a *legacy inline
-  key* badge), tags, and quick actions: **Terminal**, **Test** (connect +
+  `user@host:port`, auth kind (vault key name, password, or a _legacy inline
+  key_ badge), tags, and quick actions: **Terminal**, **Test** (connect +
   authenticate only — runs nothing), **Edit**, **Remove** (with confirm).
   Searchable, filterable by tag chips, sortable by name / last seen / status.
   Clicking a host filters the activity feed to it.
@@ -127,33 +134,28 @@ an attributed, stated reason.
 
 ## Settings
 
-| Key | Type | Default | Description |
-| --- | --- | --- | --- |
-| `connect_timeout_secs` | integer | 15 | TCP connect + auth handshake timeout. |
+| Key                    | Type   | Default | Description                                       |
+| ---------------------- | ------ | ------- | ------------------------------------------------- |
+| `connect_timeout_secs` | number | 15      | TCP connect + auth handshake timeout, 1 to 120 s. |
 
 ## Build
 
-Targets the Extism js-pdk. Requires `extism-js` on `PATH` and Node/npm.
+A TypeScript component built with the Peckboard plugin SDK
+(`peckboard-plugin-sdk`, QuickJS backend). Requires Node/npm and the
+`peck-plugin` tool (the SDK's release workflow provides it in CI).
 
 ```bash
-./build.sh
-# or:
-npm install && npm run build
-# → dist/plugin.wasm
+npm ci
+npm test
+PECK_PLUGIN=/path/to/peck-plugin npm run build
+# → dist/ssh-fleet.wasm
 ```
 
-Run the unit tests with `npm test`.
+`.github/workflows/release.yml` builds the component with the SDK's reusable
+workflow on pushes to `component-port` and on `v*` tags.
 
 ## Install
 
-Copy the built module into Peckboard's plugins directory, named to match its
-config key (the file stem is the plugin id):
-
-```bash
-cp dist/plugin.wasm <dataDir>/plugins/ssh-fleet.wasm
-```
-
-Restart Peckboard, then approve the plugin (Settings → Plugins) — it declares
-the `provide_mcp_tools`, `ssh`, `ssh_keys`, `data_store`, `user_authority`, and
-`contribute_sidebar` permissions. Upgrading from 0.2.x adds `ssh_keys`, so the
-approval prompt reappears once.
+Install from the plugin registry (Settings → Plugins), or upload
+`dist/ssh-fleet.wasm`; then review and grant its capabilities in the consent
+dialog.

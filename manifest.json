@@ -1,0 +1,403 @@
+{
+  "id": "ssh-fleet",
+  "name": "SSH Fleet",
+  "version": "1.0.0",
+  "description": "SSH Fleet: hold connection details for many SSH hosts (user + a key from Peckboard's SSH key vault, or an inline password / private key) and drive them over MCP tools — run commands on one host or across the whole fleet, read/write/edit remote files — all through native SSH in Peckboard core (keys stay in memory). Every command records the session that ran it and the reason it gave; the dashboard shows that audit trail per-host and across all hosts, and serves its hosts to Peckboard's interactive terminals: a real, tmux-persistent shell on any host, in a full-size app tab.",
+  "concurrency": 4,
+  "deadline_secs": 610,
+  "capabilities": ["store", "settings", "ssh", "ssh-keys", "user-authority"],
+  "hooks": [
+    "mcp.tool.invoke",
+    "http.request.before",
+    "http.request.authed",
+    "terminal.hosts.list",
+    "terminal.host.resolve"
+  ],
+  "ssh": {
+    "hosts": ["*"]
+  },
+  "settings": [
+    {
+      "id": "connect_timeout_secs",
+      "label": "Connect timeout (seconds)",
+      "type": "number",
+      "default": 15,
+      "description": "How long to wait for the TCP connect + auth handshake before giving up. Between 1 and 120 (core clamps larger values)."
+    }
+  ],
+  "mcp_tools": [
+    {
+      "name": "ssh_host_add",
+      "description": "Register a new SSH host in the fleet. Provide a hostname and username plus EXACTLY ONE credential: a key_id from Peckboard's SSH key vault (preferred — the plugin then stores no key material at all), a password, or an inline private_key (OpenSSH/PEM text, with an optional passphrase). Returns the stored host (credentials are never echoed back). Give it a friendly label and tags to make it easy to target later.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string",
+            "description": "Friendly name shown in the UI (defaults to the hostname)."
+          },
+          "hostname": {
+            "type": "string",
+            "description": "Host to connect to (DNS name or IP)."
+          },
+          "port": {
+            "type": "integer",
+            "description": "SSH port. Defaults to 22."
+          },
+          "username": {
+            "type": "string",
+            "description": "SSH username."
+          },
+          "key_id": {
+            "type": "string",
+            "description": "Id of a key in Peckboard's SSH key vault — the preferred credential. The key material stays in core; the host record only references it. See the key_id of an existing host in ssh_host_list, or pick a key in the SSH Fleet dashboard."
+          },
+          "password": {
+            "type": "string",
+            "description": "Password for password auth (omit if using a key)."
+          },
+          "private_key": {
+            "type": "string",
+            "description": "Private key text (OpenSSH or PEM) for key auth (omit if using a password)."
+          },
+          "passphrase": {
+            "type": "string",
+            "description": "Passphrase protecting the private key, if any."
+          },
+          "known_host": {
+            "type": "string",
+            "description": "Optional pinned server-key fingerprint (SHA256:…). If set, a mismatch aborts the connection."
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional tags for grouping/targeting."
+          }
+        },
+        "required": ["hostname", "username"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ssh_host_update",
+      "description": "Update an existing host by id. Only the fields you pass change; omit a credential to keep the current one. Passing key_id / password / private_key switches the host to that auth kind and drops the previous credential. Use ssh_host_list to find the id.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Id of the host to update."
+          },
+          "label": {
+            "type": "string",
+            "description": "New label."
+          },
+          "hostname": {
+            "type": "string",
+            "description": "New hostname."
+          },
+          "port": {
+            "type": "integer",
+            "description": "New port."
+          },
+          "username": {
+            "type": "string",
+            "description": "New username."
+          },
+          "key_id": {
+            "type": "string",
+            "description": "Switch to a key from Peckboard's SSH key vault, by id (drops any stored credential)."
+          },
+          "password": {
+            "type": "string",
+            "description": "Replace with password auth."
+          },
+          "private_key": {
+            "type": "string",
+            "description": "Replace with key auth (private key text)."
+          },
+          "passphrase": {
+            "type": "string",
+            "description": "New key passphrase."
+          },
+          "known_host": {
+            "type": "string",
+            "description": "Pin/replace the server-key fingerprint."
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Replace the tag list."
+          }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ssh_host_remove",
+      "description": "Remove a host from the fleet. Host reference: its id, label, or hostname (case-insensitive). Call ssh_host_list to see them.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "host": {
+            "type": "string",
+            "description": "Host reference: its id, label, or hostname (case-insensitive). Call ssh_host_list to see them."
+          }
+        },
+        "required": ["host"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ssh_host_list",
+      "description": "List the registered hosts (credentials redacted) with their last-seen status. A host authenticating with a vault key reports auth_kind \"key_ref\" plus its key_id and key_name. Optionally filter by tag.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "tag": {
+            "type": "string",
+            "description": "Only list hosts carrying this tag."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ssh_probe",
+      "description": "Connect and authenticate to a host without running anything, to verify reachability and credentials. Returns the server-key fingerprint (use it as known_host to pin) and latency. Host reference: its id, label, or hostname (case-insensitive). Call ssh_host_list to see them.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "host": {
+            "type": "string",
+            "description": "Host reference: its id, label, or hostname (case-insensitive). Call ssh_host_list to see them."
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 300,
+            "description": "Optional short reason (≤300 chars), shown in the SSH Fleet audit log."
+          }
+        },
+        "required": ["host"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ssh_run",
+      "description": "Run a shell command on one host and return its stdout, stderr, and exit code. The command is interpreted by the remote shell, so pipes/redirection work. Output is capped at 1 MiB per stream. Always pass `reason`: a short why, shown to the user in the audit log. Host reference: its id, label, or hostname (case-insensitive). Call ssh_host_list to see them.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "host": {
+            "type": "string",
+            "description": "Host reference: its id, label, or hostname (case-insensitive). Call ssh_host_list to see them."
+          },
+          "command": {
+            "type": "string",
+            "description": "The command line to run on the remote shell."
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 300,
+            "description": "Required. One short sentence (≤300 chars) saying WHY you are doing this — e.g. \"check disk usage before deploying\". Shown to the user in the SSH Fleet audit log."
+          },
+          "timeout_secs": {
+            "type": "integer",
+            "description": "Command timeout in seconds (default 30, max 600)."
+          }
+        },
+        "required": ["host", "command", "reason"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ssh_run_many",
+      "description": "Run the same command across multiple hosts and return a per-host result array. Target the hosts by an explicit list, by tag, or set all:true for the whole fleet. Failures on one host don't stop the others. Always pass `reason`: a short why, shown to the user in the audit log.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string",
+            "description": "The command line to run on each host."
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 300,
+            "description": "Required. One short sentence (≤300 chars) saying WHY you are doing this — e.g. \"check disk usage before deploying\". Shown to the user in the SSH Fleet audit log."
+          },
+          "hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Explicit host references (id/label/hostname)."
+          },
+          "tag": {
+            "type": "string",
+            "description": "Target every host carrying this tag."
+          },
+          "all": {
+            "type": "boolean",
+            "description": "Target every registered host."
+          },
+          "timeout_secs": {
+            "type": "integer",
+            "description": "Per-host command timeout in seconds."
+          }
+        },
+        "required": ["command", "reason"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ssh_read_file",
+      "description": "Read a remote file over SFTP and return its text content (also base64 for binary). Capped at 1 MiB. Host reference: its id, label, or hostname (case-insensitive). Call ssh_host_list to see them.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "host": {
+            "type": "string",
+            "description": "Host reference: its id, label, or hostname (case-insensitive). Call ssh_host_list to see them."
+          },
+          "path": {
+            "type": "string",
+            "description": "Absolute or remote-home-relative path to read."
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 300,
+            "description": "Optional short reason (≤300 chars), shown in the SSH Fleet audit log."
+          }
+        },
+        "required": ["host", "path"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ssh_write_file",
+      "description": "Write (create/overwrite) a remote file over SFTP. Provide `content` for text or `content_base64` for binary. Always pass `reason`: a short why, shown to the user in the audit log. Host reference: its id, label, or hostname (case-insensitive). Call ssh_host_list to see them.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "host": {
+            "type": "string",
+            "description": "Host reference: its id, label, or hostname (case-insensitive). Call ssh_host_list to see them."
+          },
+          "path": {
+            "type": "string",
+            "description": "Remote path to write."
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 300,
+            "description": "Required. One short sentence (≤300 chars) saying WHY you are doing this — e.g. \"check disk usage before deploying\". Shown to the user in the SSH Fleet audit log."
+          },
+          "content": {
+            "type": "string",
+            "description": "UTF-8 text content."
+          },
+          "content_base64": {
+            "type": "string",
+            "description": "Base64 content, for binary files."
+          }
+        },
+        "required": ["host", "path", "reason"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ssh_edit_file",
+      "description": "Edit a remote file: either replace its whole content (`content`), or do a literal find/replace (`find` + optional `replace`, replacing every occurrence; set expect_count to assert how many). Reads the file, applies the change, writes it back. Always pass `reason`: a short why, shown to the user in the audit log. Host reference: its id, label, or hostname (case-insensitive). Call ssh_host_list to see them.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "host": {
+            "type": "string",
+            "description": "Host reference: its id, label, or hostname (case-insensitive). Call ssh_host_list to see them."
+          },
+          "path": {
+            "type": "string",
+            "description": "Remote path to edit."
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 300,
+            "description": "Required. One short sentence (≤300 chars) saying WHY you are doing this — e.g. \"check disk usage before deploying\". Shown to the user in the SSH Fleet audit log."
+          },
+          "content": {
+            "type": "string",
+            "description": "Full replacement content (also creates a new file)."
+          },
+          "find": {
+            "type": "string",
+            "description": "Literal substring to replace."
+          },
+          "replace": {
+            "type": "string",
+            "description": "Replacement for `find` (default: empty = delete it)."
+          },
+          "expect_count": {
+            "type": "integer",
+            "description": "If set, fail unless exactly this many occurrences are replaced."
+          }
+        },
+        "required": ["host", "path", "reason"],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "routes": {
+    "public": [
+      {
+        "method": "GET",
+        "path": "/plugin-api/v1/ssh-fleet"
+      }
+    ],
+    "authed": [
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/ssh-fleet/hosts"
+      },
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/ssh-fleet/ssh-keys"
+      },
+      {
+        "method": "POST",
+        "path": "/api/plugin-ui/ssh-fleet/hosts"
+      },
+      {
+        "method": "POST",
+        "path": "/api/plugin-ui/ssh-fleet/host-remove"
+      },
+      {
+        "method": "GET",
+        "path": "/api/plugin-ui/ssh-fleet/activity"
+      },
+      {
+        "method": "POST",
+        "path": "/api/plugin-ui/ssh-fleet/probe"
+      },
+      {
+        "method": "POST",
+        "path": "/api/plugin-ui/ssh-fleet/probe-draft"
+      }
+    ]
+  },
+  "ui": {
+    "items": [
+      {
+        "kind": "sidebar",
+        "id": "ssh-fleet",
+        "label": "SSH Fleet",
+        "icon": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"2\" y=\"3\" width=\"20\" height=\"8\" rx=\"2\"/><rect x=\"2\" y=\"13\" width=\"20\" height=\"8\" rx=\"2\"/><line x1=\"6\" y1=\"7\" x2=\"6.01\" y2=\"7\"/><line x1=\"6\" y1=\"17\" x2=\"6.01\" y2=\"17\"/></svg>",
+        "path": "/plugin-api/v1/ssh-fleet"
+      }
+    ]
+  }
+}

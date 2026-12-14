@@ -4,9 +4,11 @@
 //
 // Ordering + the poll cursor use a monotonic sequence (see counter.ts), so no
 // wall clock is needed; the human `ts` comes from the ssh host-fn response.
+// Each record claims its own key atomically, so concurrent instances never
+// overwrite each other's entries.
 
-import { storeList, storePut, storeDelete } from "./host";
-import { nextSeq } from "./counter";
+import { storeList, storeDelete } from "./host";
+import { claimSeq } from "./counter";
 
 const COLLECTION = "activity";
 const CAP = 500;
@@ -119,11 +121,11 @@ function keyFor(id: number): string {
 
 /// Append an event, stamped with its actor, and return the stored record.
 export function logActivity(ev: Omit<Activity, "id">, actor?: Actor): Activity {
-  const id = nextSeq("activity_seq");
-  const rec: Activity = { id, ...ev, ...(actor ? actorFields(actor) : {}) };
-  storePut(COLLECTION, keyFor(id), rec);
+  const who = actor ? actorFields(actor) : {};
+  let rec: Activity | null = null;
+  claimSeq("activity_seq", COLLECTION, keyFor, (id) => (rec = { id, ...ev, ...who }));
   trim();
-  return rec;
+  return rec as unknown as Activity;
 }
 
 /// The feed for the dashboard, oldest-first. Two modes:
